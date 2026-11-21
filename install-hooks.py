@@ -3,7 +3,7 @@
 'loaf-busy-hook'; writes nothing when ours are already in place, else backs the file up first.
 Usage: install-hooks.py [--remove] [settings.json] (default ~/.claude/settings.json). --remove takes ours out
 and leaves every other hook as it was."""
-import json, os, shutil, sys, time
+import json, os, shutil, stat, sys, time
 
 args = [a for a in sys.argv[1:] if a != "--remove"]
 remove = len(args) < len(sys.argv) - 1
@@ -44,6 +44,10 @@ for event in list(hooks) if remove else events:
 if hooks: data["hooks"] = hooks
 else: data.pop("hooks", None)
 tmp = path + ".tmp-loaf"
-json.dump(data, open(tmp, "w"), indent=2); open(tmp, "a").write("\n")
+mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600   # a private settings.json stays private
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f, indent=2); f.write("\n")
+os.chmod(tmp, mode)   # open() applies the umask; the file keeps exactly the old mode
 os.replace(tmp, path)
 print("loaf busy hooks", "removed from" if remove else "installed in", path)

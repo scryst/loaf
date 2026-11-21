@@ -37,6 +37,15 @@ class InstallHooks(unittest.TestCase):
     def loaf_commands(self, data, event):
         return [h["command"] for g in data["hooks"][event] for h in g["hooks"] if "loaf-busy-hook" in h["command"]]
 
+    def test_rewrite_keeps_the_file_mode(self):
+        self.write({"hooks": {"Stop": [GATE]}})
+        os.chmod(self.path, 0o640)
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertEqual(oct(os.stat(self.path).st_mode & 0o777), "0o640")
+        os.chmod(self.path, 0o600)
+        self.assertEqual(self.run_script("--remove").returncode, 0)
+        self.assertEqual(oct(os.stat(self.path).st_mode & 0o777), "0o600")
+
     def test_first_run_adds_entries_and_keeps_other_hooks(self):
         self.write({"model": "x", "hooks": {"PreToolUse": [GATE], "Stop": [GATE]}})
         r = self.run_script()

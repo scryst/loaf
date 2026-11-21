@@ -43,8 +43,6 @@ enum EventLog {
 
 // MARK: - Power state
 
-let systemTypes: Set<String> = ["PreventUserIdleSystemSleep", "NoIdleSleep", "NoIdleSleepAssertion", "PreventSystemSleep"]
-
 func procName(_ pid: Int32) -> String {
     var buf = [CChar](repeating: 0, count: 1024)
     return proc_name(pid, &buf, 1024) > 0 ? String(cString: buf) : "pid \(pid)"
@@ -78,7 +76,7 @@ func currentHolders() -> [String] {
     for (pidNum, list) in dict {
         for a in list {
             let type = a["AssertionTrueType"] as? String ?? a["AssertType"] as? String ?? ""
-            guard systemTypes.contains(type), (a[kIOPMAssertionLevelKey] as? NSNumber)?.intValue != 0 else { continue }
+            guard PowerHolds.systemTypes.contains(type), (a[kIOPMAssertionLevelKey] as? NSNumber)?.intValue != 0 else { continue }
             // coreaudiod and friends hold on behalf of the app that is actually playing
             let pid = (a["AssertionOnBehalfOfPID"] as? NSNumber)?.int32Value ?? pidNum.int32Value
             if pid == getpid() || pidNum.int32Value == getpid() { continue }   // the chime's own short hold is not "something keeping the Mac up"
@@ -226,8 +224,9 @@ enum Alerts {
 struct PowerHold: Equatable { var pid: Int32; var process: String; var type: String; var name: String; var forPid: Int32? = nil }
 
 enum PowerHolds {
-    static let displayTypes: Set = ["NoDisplaySleepAssertion", "PreventUserIdleDisplaySleep", "InternalPreventDisplaySleep"]
-    static let systemTypes: Set = ["NoIdleSleepAssertion", "PreventUserIdleSystemSleep", "PreventSystemSleep"]
+    static let displayTypes: Set<String> = ["NoDisplaySleepAssertion", "PreventUserIdleDisplaySleep", "InternalPreventDisplaySleep"]
+    /// The one list of system-sleep hold names: pmset spells them one way, IOPMCopyAssertionsByProcess another ("NoIdleSleep").
+    static let systemTypes: Set<String> = ["NoIdleSleepAssertion", "NoIdleSleep", "PreventUserIdleSystemSleep", "PreventSystemSleep"]
     /// macOS's own bookkeeping: "the display is on" and "the user just typed", never a reason the screen stays on.
     static let bookkeeping: Set = ["powerd", "WindowServer"]
 
@@ -810,7 +809,14 @@ enum SessionNames {
     static var appRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Claude/claude-code-sessions").path
     static var projectsRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects").path
     static var titles: [String: String] = [:]
+    static func forget() { titles = [:]; folders = [:]; misses = [:]; indexedAt = .distantPast; searches = 0 }
     private static var folders: [String: String] = [:]
+    /// Ids with no transcript yet, and when we looked: the folder search lists every project, so a new session that has
+    /// none is not searched for again within `missFor` seconds (the card asks every refresh).
+    private static var misses: [String: Date] = [:]
+    static let missFor = 60.0
+    /// Folder searches made; the check counts them.
+    static var searches = 0
     private static var indexedAt = Date.distantPast
 
     static func name(_ id: String, now: Date = Date()) -> String? {
@@ -821,8 +827,10 @@ enum SessionNames {
             if let t = titles[id] { return t }
         }
         if let f = folders[id] { return f }
+        if let at = misses[id], now.timeIntervalSince(at) < missFor { return nil }
+        searches += 1
         let f = folder(id)
-        if let f { folders[id] = f }
+        if let f { folders[id] = f; misses[id] = nil } else { misses[id] = now }
         return f
     }
 
@@ -1112,33 +1120,46 @@ final class Model: ObservableObject {
         let keepAwake = awake && hold.floor == nil
         guard !keepAwake, now.timeIntervalSince(lastWake) >= 120,
               let minutes = IdleSleep.sleepMinutes(), minutes > 0 else { return }
-        let holders = currentHolders()
-        guard let idle = IdleSleep.idleSeconds(),
-              IdleSleep.shouldSleep(idleSeconds: idle, sleepMinutes: minutes, keepAwake: keepAwake, allowSleep: allowSleep,
-                                    secondsSinceWake: now.timeIntervalSince(lastWake), holders: holders,
-                                    inUse: IdleSleep.inUse(PowerHolds.live())) else { return }
-        EventLog.write("idle \(Int(idle / 60))m with \(awake ? "agents held off by the safety floor (\(hold.floor ?? ""))" : "no agents"); app holds \(holders.joined(separator: ", ")) ignored: sleeping the Mac now")
-        SleepHold.pmsetSleepNow()
+        let (allow, since, awakeNow, floor) = (allowSleep, now.timeIntervalSince(lastWake), awake, hold.floor)
+        Self.readQueue.async {   // the pmset reads below take 100+ ms: never on the main thread
+            let holders = currentHolders()
+            guard let idle = IdleSleep.idleSeconds(),
+                  IdleSleep.shouldSleep(idleSeconds: idle, sleepMinutes: minutes, keepAwake: keepAwake, allowSleep: allow,
+                                        secondsSinceWake: since, holders: holders,
+                                        inUse: IdleSleep.inUse(PowerHolds.live())) else { return }
+            EventLog.write("idle \(Int(idle / 60))m with \(awakeNow ? "agents held off by the safety floor (\(floor ?? ""))" : "no agents"); app holds \(holders.joined(separator: ", ")) ignored: sleeping the Mac now")
+            SleepHold.pmsetSleepNow()
+        }
     }
+    /// Where the slow pmset reads run. Serial, so two reads never pile up on one slow Mac.
+    private static let readQueue = DispatchQueue(label: "loaf.pmset-read", qos: .utility)
+    /// Tests replace this to see which thread reads the holds.
+    var readHolds: () -> [PowerHold] = PowerHolds.live
 
     /// Called once a minute by the app. Reads the holds only once the user has been away long enough.
     func checkScreenIdle() {
         guard screenOffWhenIdle, !ScreenIdle.screenAsleep, let idle = IdleSleep.idleSeconds(),
               idle >= Double(screenOffMinutes) * 60 else { return }
-        let holds = PowerHolds.live()
-        guard ScreenIdle.shouldTurnOff(idleSeconds: idle, minutes: screenOffMinutes, screenAsleep: false, holds: holds) else { return }
-        let forgotten = holds.filter(PowerHolds.forgotten)
-        EventLog.write("idle \(Int(idle / 60))m and " + (forgotten.isEmpty ? "nothing holds the screen on" :
-            "only forgotten holds keep the screen on (\(forgotten.count) from \(Set(forgotten.map(\.process)).sorted().joined(separator: ", ")))") + ": screen off")
-        ScreenIdle.turnOff()
+        let minutes = screenOffMinutes
+        Self.readQueue.async {
+            let holds = PowerHolds.live()
+            guard ScreenIdle.shouldTurnOff(idleSeconds: idle, minutes: minutes, screenAsleep: false, holds: holds) else { return }
+            let forgotten = holds.filter(PowerHolds.forgotten)
+            EventLog.write("idle \(Int(idle / 60))m and " + (forgotten.isEmpty ? "nothing holds the screen on" :
+                "only forgotten holds keep the screen on (\(forgotten.count) from \(Set(forgotten.map(\.process)).sorted().joined(separator: ", ")))") + ": screen off")
+            ScreenIdle.turnOff()
+        }
     }
 
     /// The card's list of other apps holding the screen or the Mac awake.
     func refreshAppHolds(now: Date = Date()) {
         guard now.timeIntervalSince(appHoldsAt) >= 10 else { return }
         appHoldsAt = now
-        let rows = PowerHolds.rows(PowerHolds.live())
-        if rows != appHolds { appHolds = rows }
+        let read = readHolds
+        Self.readQueue.async {
+            let rows = PowerHolds.rows(read())   // owningApp walks processes too: off the main thread with the pmset read
+            DispatchQueue.main.async { [weak self] in if let self, rows != self.appHolds { self.appHolds = rows } }
+        }
     }
 
     /// Tests replace the battery reading, so a check never sends a real alert.
@@ -1180,7 +1201,7 @@ final class Model: ObservableObject {
                         guard let self else { return }
                         self.backgroundScanning = false
                         self.takeBackground(b)
-                        self.refresh()
+                        self.refresh(now: now)   // the scan's own clock, so a simulated clock stays simulated
                     }
                 }
             }
@@ -2123,6 +2144,28 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
     check((try? String(contentsOfFile: out, encoding: .utf8)) == "Mac battery at 20%|Plug it in soon. At 10% Loaf stops keeping the Mac awake for agents.",
           "the alert command gets the title and the body")
     check(got == ["20:20", "10:10", "9:10"], "battery alerts once at 20% and 10%; plugged in starts over; a drop past both alerts once (got \(got))")
+    // one source for hold types: the IOKit spelling "NoIdleSleep" and pmset's "NoIdleSleepAssertion" both count as system holds
+    check(["NoIdleSleep", "NoIdleSleepAssertion", "PreventUserIdleSystemSleep", "PreventSystemSleep"].allSatisfy(PowerHolds.systemTypes.contains),
+          "hold types: one list serves the card and the idle-sleep check")
+    // the card's pmset read runs off the main thread, and the rows still arrive on it
+    MainActor.assumeIsolated {
+        let m = Model(); var readOnMain: Bool?
+        m.readHolds = { readOnMain = Thread.isMainThread; return PowerHolds.parse("Listed by owning process:\n   pid 950(caffeinate): [0x4] 00:03:00 PreventUserIdleSystemSleep named: \"x\"\n") }
+        m.refreshAppHolds(now: Date()); spin(1)
+        check(readOnMain == false && m.appHolds.first?.app == "caffeinate", "card holds: pmset read off the main thread (main: \(String(describing: readOnMain)))")
+    }
+    // a session with no transcript is searched for once a minute, not on every refresh; once the file exists it is found
+    let proj = FileManager.default.temporaryDirectory.appendingPathComponent("loaf-proj-\(getpid())")
+    try? FileManager.default.createDirectory(at: proj.appendingPathComponent("slug"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: proj) }
+    let savedRoots = (SessionNames.appRoot, SessionNames.projectsRoot)
+    SessionNames.forget(); SessionNames.appRoot = proj.path + "/none"; SessionNames.projectsRoot = proj.path
+    let t = Date()
+    _ = SessionNames.name("sess-1", now: t); _ = SessionNames.name("sess-1", now: t.addingTimeInterval(5)); _ = SessionNames.name("sess-1", now: t.addingTimeInterval(20))
+    check(SessionNames.searches == 1, "session names: a missing transcript is searched for once, not every refresh (searches: \(SessionNames.searches))")
+    try? "{\"cwd\":\"/work/myproj\"}".write(to: proj.appendingPathComponent("slug/sess-1.jsonl"), atomically: true, encoding: .utf8)
+    check(SessionNames.name("sess-1", now: t.addingTimeInterval(61)) == "myproj", "session names: found once the miss has aged out")
+    SessionNames.forget(); (SessionNames.appRoot, SessionNames.projectsRoot) = savedRoots
     exit(failures == 0 ? 0 : 1)
 }
 if args.contains("--power") {   // prints the live holds as the card lists them, and whether the screen would go off now
@@ -2149,7 +2192,13 @@ if args.contains("--holders") {   // prints the card's "keeping it awake" rows f
     print(String(format: "%d rows, %d named, %.1f ms", rows.count, rows.filter { $0.name != "Claude session" }.count, ms))
     exit(0)
 }
-if let i = args.firstIndex(of: "--fake-sudo"), i + 1 < args.count { SleepHold.sudo = args[i + 1] }   // tests: a script that logs its arguments
+// tests: a script that logs its arguments. Only with LOAF_TEST=1, so a stray flag can never swap the real sudo for another program.
+if let i = args.firstIndex(of: "--fake-sudo"), i + 1 < args.count {
+    guard ProcessInfo.processInfo.environment["LOAF_TEST"] == "1" else {
+        FileHandle.standardError.write(Data("--fake-sudo needs LOAF_TEST=1 in the environment\n".utf8)); exit(2)
+    }
+    SleepHold.sudo = args[i + 1]
+}
 if args.contains("--test-prefs"), let verb = args.last {
     let m = Model()
     if verb == "set-on" { m.chimeOnClose = true } else if verb == "set-off" { m.chimeOnClose = false }

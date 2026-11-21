@@ -20,10 +20,17 @@ bin="$tmp/Loaf.app/Contents/MacOS/Loaf"
 "$bin" --test-idle-sleep | grep -q FAIL && { echo "FAIL: idle-sleep"; exit 1; } || true
 "$bin" --test-power
 # Lid sleep rule: takes a stub in place of sudo, so the real sleep helper and pmset are never touched.
-# --test-busy is not wired here: it fails at steps 6-14 today (see the 11-20 report), so it would block every commit.
+# --fake-sudo only works with LOAF_TEST=1; without it Loaf must refuse (exit 2) and never run the stub.
+export LOAF_TEST=1
 stub="$tmp/fake-sudo"; printf '#!/bin/sh\nexit 0\n' > "$stub"; chmod +x "$stub"
 "$bin" --test-sleep --fake-sudo "$stub" > "$tmp/sleep.out" || { cat "$tmp/sleep.out"; echo "FAIL: sleep"; exit 1; }
 echo "ok: sleep passes: $(grep -c PASS "$tmp/sleep.out")"
+rc=0; env -u LOAF_TEST "$bin" --test-sleep --fake-sudo "$stub" >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || { echo "FAIL: --fake-sudo ran without LOAF_TEST=1 (exit $rc)"; exit 1; }
+echo "ok: --fake-sudo refused without LOAF_TEST"
+# The busy signal on a simulated clock: grace, the 4-minute-old file, the 2-hour cap.
+"$bin" --test-busy --fake-sudo "$stub" > "$tmp/busy.out" || { cat "$tmp/busy.out"; echo "FAIL: busy"; exit 1; }
+echo "ok: busy passes: $(grep -c PASS "$tmp/busy.out")"
 "$bin" --holders | tail -1 | sed 's/^/ok: live holders /'
 "$bin" --notify-status | sed 's/^/ok: /'
 echo "all checks passed"
