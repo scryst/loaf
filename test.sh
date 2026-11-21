@@ -19,6 +19,11 @@ bin="$tmp/Loaf.app/Contents/MacOS/Loaf"
 "$bin" --test-idle-sleep | grep -c PASS | sed 's/^/ok: idle-sleep passes: /'
 "$bin" --test-idle-sleep | grep -q FAIL && { echo "FAIL: idle-sleep"; exit 1; } || true
 "$bin" --test-power
+# Lid sleep rule: takes a stub in place of sudo, so the real sleep helper and pmset are never touched.
+# --test-busy is not wired here: it fails at steps 6-14 today (see the 11-20 report), so it would block every commit.
+stub="$tmp/fake-sudo"; printf '#!/bin/sh\nexit 0\n' > "$stub"; chmod +x "$stub"
+"$bin" --test-sleep --fake-sudo "$stub" > "$tmp/sleep.out" || { cat "$tmp/sleep.out"; echo "FAIL: sleep"; exit 1; }
+echo "ok: sleep passes: $(grep -c PASS "$tmp/sleep.out")"
 "$bin" --holders | tail -1 | sed 's/^/ok: live holders /'
 "$bin" --notify-status | sed 's/^/ok: /'
 echo "all checks passed"

@@ -283,7 +283,10 @@ enum PowerHolds {
             if displayTypes.contains(h.type) { what = "screen on" }
             else if systemTypes.contains(h.type) { what = h.process == "coreaudiod" ? "audio" : "awake" }
             else { continue }
-            guard let name = app(h.forPid ?? h.pid, h.process), !(name == "Claude" && h.forPid == nil) else { continue }
+            // A `caffeinate` started from ssh or a detached tmux has no app ancestor: it still counts, as "caffeinate".
+            // Other daemons with no app stay uncounted (line 102).
+            guard let name = app(h.forPid ?? h.pid, h.process) ?? (h.process == "caffeinate" ? "caffeinate" : nil),
+                  !(name == "Claude" && h.forPid == nil) else { continue }
             if counts[name] == nil { order.append(name) }
             counts[name, default: [:]][what, default: 0] += 1
         }
@@ -2098,6 +2101,9 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
     let build = PowerHolds.parse("Listed by owning process:\n   pid 77(sharingd): [0x1] 00:00:20 PreventUserIdleSystemSleep named: \"Handoff\"\n   pid 900(caffeinate): [0x2] 00:41:00 PreventUserIdleSystemSleep named: \"caffeinate command-line tool\"\n   pid 901(caffeinate): [0x3] 00:12:00 PreventUserIdleSystemSleep named: \"caffeinate command-line tool\"\n")
     check(PowerHolds.rows(build, me: 1) { pid, _ in pid >= 900 ? "Terminal" : nil } == [.init(app: "Terminal", what: "awake (2)", count: 2)],
           "card rows: two caffeinated builds from Terminal collapse to one row; a background service with no app is left out")
+    let ssh = PowerHolds.parse("Listed by owning process:\n   pid 950(caffeinate): [0x4] 00:03:00 PreventUserIdleSystemSleep named: \"caffeinate command-line tool\"\n")
+    check(PowerHolds.rows(ssh, me: 1) { _, _ in nil } == [.init(app: "caffeinate", what: "awake", count: 1)],
+          "card rows: a caffeinate with no app (started over ssh or in tmux) still counts, so idle sleep waits for it")
     check(ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds), "screen off: idle 25m, only Discord's forgotten locks")
     check(!ScreenIdle.shouldTurnOff(idleSeconds: 10 * 60, minutes: 20, screenAsleep: false, holds: holds), "screen stays: idle 10m of 20")
     check(!ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: true, holds: holds), "screen stays: already off")
@@ -2260,7 +2266,9 @@ if args.contains("--test-busy") {
             case 119: step("13. 2 h 1 min: no longer counted, grace", dt, agents: 0, awake: true)
             case 177: step("14. 3 h, still writing: may sleep", dt, agents: 0, awake: false)
             default:
-                m.refresh(now: t0.addingTimeInterval(dt))
+                // Scan synchronously: refresh() hands the once-a-minute scan to a background queue, so reading m.background
+                // right after it saw whatever the last finished scan left, not this step's count.
+                m.background = Busy.scanBackground(now: t0.addingTimeInterval(dt))
                 let expected = Double(k) * every <= Busy.openLimit ? 1 : 0
                 if m.background.total != expected { print("FAIL background task at \(Int(dt - start)) s: counted \(m.background.total), expected \(expected)"); failures += 1 }
             }

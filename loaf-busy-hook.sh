@@ -2,10 +2,10 @@
 # Claude Code hook for Loaf: `loaf-busy-hook.sh touch` (UserPromptSubmit, PreToolUse, PostToolUse) marks this session as
 # working, `loaf-busy-hook.sh remove` (Stop, SessionEnd) clears it. The hook JSON arrives on stdin; only session_id is used.
 # Loaf counts a session busy while its file was touched in the last 3 minutes. Always exits 0: it must never fail or slow a session.
-# Shell builtins only on the touch path: it runs twice per tool call, so it starts no process beyond this shell.
+# It runs on every prompt and tool call, so it reads at most 4 KB of stdin: session_id comes first in the payload, and a
+# byte-by-byte shell loop cost 53 s on a 229 KB PostToolUse payload (review-loaf, 12:0x PT), past the 2 s hook timeout.
 d="$HOME/Library/Application Support/Loaf/busy"
-input=
-while IFS= read -r line || [ -n "$line" ]; do input="$input$line"; done
+input=$(/usr/bin/head -c 4096)
 case "$input" in *'"session_id"'*) ;; *) exit 0 ;; esac
 id=${input#*\"session_id\"}
 id=${id#*\"}
