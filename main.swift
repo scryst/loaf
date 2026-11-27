@@ -97,8 +97,11 @@ enum IdleSleep {
 
     /// True when an app the person is using holds the screen or the Mac awake on purpose (a movie, a call, `caffeinate`,
     /// music): macOS itself would stay up, so Loaf must not sleep it. The card's "Other apps" rule decides what counts, so
-    /// Claude's own hold, macOS bookkeeping, Discord's leftover locks and daemons with no app never block the sleep.
-    static func inUse(_ holds: [PowerHold]) -> Bool { !PowerHolds.rows(holds).isEmpty || !PowerHolds.screenBlockers(holds).isEmpty }
+    /// Claude's own hold, macOS bookkeeping, screen locks left behind (PowerHolds.forgotten) and daemons with no app never
+    /// block the sleep.
+    static func inUse(_ holds: [PowerHold], app: (Int32, String) -> String? = { pid, _ in owningApp(pid)?.localizedName }) -> Bool {
+        !PowerHolds.rows(holds, app: app).isEmpty || !PowerHolds.screenBlockers(holds).isEmpty
+    }
 
     static func idleSeconds() -> Double? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
@@ -258,14 +261,23 @@ enum PowerHolds {
 
     static func live() -> [PowerHold] { IdleSleep.pmsetOutput(["-g", "assertions"]).map(parse) ?? [] }
 
-    /// Holds that may be left behind and so never count against turning the screen off: Discord takes a "Video Wake
-    /// Lock" per call or stream and can keep them for hours after it ends.
-    /// Matched by app, not by name: Chrome uses the same name while a video really plays.
-    static func forgotten(_ h: PowerHold) -> Bool { h.process.hasPrefix("Discord") && h.name == "Video Wake Lock" }
+    /// The app in front, and the app a pid belongs to (both as the app's pid). Tests replace them.
+    static var frontmost: () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    static var appOf: (Int32) -> Int32? = { owningApp($0)?.processIdentifier }
+
+    /// A screen hold whose app is not in front: nobody is watching what it holds the screen on for. Discord kept 15
+    /// "Video Wake Locks" for hours and an Electron editor kept one for 85 hours, both idle behind other windows. Sound
+    /// does not vouch for a screen hold: Discord had its audio open all that day, in a voice channel, and sound needs no
+    /// screen (a playing app keeps the Mac awake through its audio hold instead). A movie is in front. Judged by where the app is, not by its name, so the next app that forgets a lock needs no new rule.
+    static func forgotten(_ h: PowerHold, in holds: [PowerHold] = []) -> Bool {
+        guard displayTypes.contains(h.type) else { return false }
+        let owner = h.forPid ?? h.pid
+        return (appOf(owner) ?? owner) != frontmost()
+    }
 
     /// Display holds that should keep the screen on.
     static func screenBlockers(_ holds: [PowerHold]) -> [PowerHold] {
-        holds.filter { displayTypes.contains($0.type) && !bookkeeping.contains($0.process) && !forgotten($0) }
+        holds.filter { displayTypes.contains($0.type) && !bookkeeping.contains($0.process) && !forgotten($0, in: holds) }
     }
 
     /// One card row per app, most holds first: what it holds ("screen on (2), audio") and how many holds in all.
@@ -277,7 +289,7 @@ enum PowerHolds {
     static func rows(_ holds: [PowerHold], me: Int32 = getpid(),
                      app: (Int32, String) -> String? = { pid, _ in owningApp(pid)?.localizedName }) -> [Row] {
         var counts: [String: [String: Int]] = [:], order: [String] = []
-        for h in holds where !bookkeeping.contains(h.process) && !forgotten(h) && h.pid != me && h.forPid != me {
+        for h in holds where !bookkeeping.contains(h.process) && !forgotten(h, in: holds) && h.pid != me && h.forPid != me {
             let what: String
             if displayTypes.contains(h.type) { what = "screen on" }
             else if systemTypes.contains(h.type) { what = h.process == "coreaudiod" ? "audio" : "awake" }
@@ -876,11 +888,17 @@ enum Busy {
     /// writes its output there; a background subagent's .output is a symlink to its transcript, which grows while it runs.
     static var tasksRoot: URL? = URL(fileURLWithPath: "/private/tmp/claude-\(getuid())")
     /// An output file written to within `fresh` seconds, or held open for writing by a live process (a quiet step of a long
-    /// gate writes nothing for minutes). Neither test counts a file once it was first seen more than `openLimit` ago, so a
-    /// forgotten server that keeps logging cannot keep the lid-shut Mac awake all night.
+    /// gate writes nothing for minutes). A file that is still being written to stops counting `openLimit` after it was first
+    /// seen, so a forgotten server that keeps logging cannot keep the lid-shut Mac awake all night. A file held open that has
+    /// not changed since it was first seen is a wait on work elsewhere (a session waiting on a job on another machine, which
+    /// writes nothing until the job ends, often hours later): it counts for `quietLimit`. With only the 2 h cap, the
+    /// lid-shut Mac slept twice in one night while a session still waited on such jobs.
     static let openLimit = 2 * 3600.0
-    /// When each output file (by its real path) was first seen counting; files no longer seen are dropped each scan.
+    static let quietLimit = 12 * 3600.0
+    /// When each output file (by its real path) was first seen counting, and its modification time then; files no longer
+    /// seen are dropped each scan.
     private static var firstSeen: [String: Date] = [:]
+    private static var mtimeAtFirst: [String: Int] = [:]
     /// `bySession`: how many counting outputs each session has, and when the oldest of them was made (task start).
     struct Background { var recent = 0; var open = 0; var total: Int { recent + open }; var millis = 0.0
                         var bySession: [String: (count: Int, since: Date)] = [:] }
@@ -944,29 +962,35 @@ enum Busy {
         var b = Background()
         guard let root = tasksRoot else { return b }
         let t0 = CACurrentMediaTime()
-        var young = Set<String>(), candidates = 0, seen: [String: Date] = [:]
+        var young = Set<String>(), candidates = 0, seen: [String: Date] = [:], mtimes: [String: Int] = [:]
         for f in taskFiles(under: root) {
             var st = stat()
             guard stat(f, &st) == 0 else { continue }   // follows the symlink to the subagent transcript
             let age = now.timeIntervalSince(Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec)))
-            guard age <= openLimit else { continue }
+            guard age <= quietLimit else { continue }
             let path = real(f), first = firstSeen[path] ?? now
-            seen[path] = first
-            guard now.timeIntervalSince(first) <= openLimit else { continue }   // still written to, but for too long
-            if age <= fresh { b.recent += 1; young.insert(path); count(&b, f, since: born(st)) } else { candidates += 1 }
+            seen[path] = first; mtimes[path] = mtimeAtFirst[path] ?? Int(st.st_mtimespec.tv_sec)
+            if age <= fresh {
+                guard now.timeIntervalSince(first) <= openLimit else { continue }   // still written to, but for too long
+                b.recent += 1; young.insert(path); count(&b, f, since: born(st))
+            } else { candidates += 1 }
         }
         if candidates > 0 {   // only look at open files when an older output file exists that could still be held
             for path in openForWriting(prefix: real(root.path)) {
                 var st = stat()
-                guard stat(path, &st) == 0, now.timeIntervalSince(Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))) <= openLimit,
+                guard stat(path, &st) == 0, now.timeIntervalSince(Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))) <= quietLimit,
                       !young.contains(path) else { continue }
-                let first = seen[path] ?? firstSeen[path] ?? now
+                let first = seen[path] ?? firstSeen[path] ?? now, mtime = Int(st.st_mtimespec.tv_sec)
                 seen[path] = first
-                guard now.timeIntervalSince(first) <= openLimit else { continue }
+                let firstMtime = mtimes[path] ?? mtimeAtFirst[path] ?? mtime
+                mtimes[path] = firstMtime
+                // Unchanged since first seen: a quiet wait. Changed since: a long runner still writing.
+                guard now.timeIntervalSince(first) <= (firstMtime == mtime ? quietLimit : openLimit) else { continue }
                 b.open += 1; count(&b, path, since: born(st))
             }
         }
         firstSeen = seen
+        mtimeAtFirst = mtimes
         b.millis = (CACurrentMediaTime() - t0) * 1000
         return b
     }
@@ -1144,7 +1168,7 @@ final class Model: ObservableObject {
         Self.readQueue.async {
             let holds = PowerHolds.live()
             guard ScreenIdle.shouldTurnOff(idleSeconds: idle, minutes: minutes, screenAsleep: false, holds: holds) else { return }
-            let forgotten = holds.filter(PowerHolds.forgotten)
+            let forgotten = holds.filter { PowerHolds.forgotten($0, in: holds) }
             EventLog.write("idle \(Int(idle / 60))m and " + (forgotten.isEmpty ? "nothing holds the screen on" :
                 "only forgotten holds keep the screen on (\(forgotten.count) from \(Set(forgotten.map(\.process)).sorted().joined(separator: ", ")))") + ": screen off")
             ScreenIdle.turnOff()
@@ -1638,7 +1662,7 @@ struct Panel: View {
                     get: { model.allowSleep }, set: { _ in model.toggleAllowSleep() }))
                 Rectangle().fill(Ink.faint).frame(height: 1).padding(.leading, 12)
                 SettingRow(label: "Screen off after \(model.screenOffMinutes) min idle",
-                           help: "Turns the screen off when nothing but a forgotten hold (Discord's video lock) keeps it on", on: $model.screenOffWhenIdle)
+                           help: "Turns the screen off when nothing keeps it on but a hold from an app that is neither in front nor playing sound", on: $model.screenOffWhenIdle)
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.group))
             .padding(.horizontal, 8)
@@ -1986,16 +2010,29 @@ if args.contains("--test-idle-sleep") {
     check("app in use blocks the sleep", inUse: true, expected: false)
     // what counts as "in use", from real `pmset -g assertions` lines
     func holds(_ lines: String) -> [PowerHold] { PowerHolds.parse("Listed by owning process:\n" + lines) }
-    let video = holds("   pid 410(Google Chrome): [0x0001] 00:10:00 NoDisplaySleepAssertion named: \"Video Playing\"\n")
+    let liveFront = PowerHolds.frontmost, liveAppOf = PowerHolds.appOf
+    PowerHolds.frontmost = { nil }; PowerHolds.appOf = { $0 }   // fixture pids are their own apps; nothing in front
+    let names: [Int32: String] = [410: "Google Chrome", 68387: "Antigravity", 41425: "Discord", 600: "Claude"]
+    let appNames: (Int32, String) -> String? = { pid, _ in names[pid] }
+    let video = holds("   pid 410(Google Chrome): [0x0001] 00:10:00 NoDisplaySleepAssertion named: \"Video Playing\"\n" +
+                      "   pid 180(coreaudiod): [0x0005] 00:10:00 PreventUserIdleSystemSleep named: \"com.apple.audio.context\"\n" +
+                      "\tCreated for PID: 410.\n")
+    let antigravity = holds("   pid 68387(Antigravity): [0x0006] 85:06:11 NoDisplaySleepAssertion named: \"Electron\"\n")
     let discordOnly = holds("   pid 41425(Discord): [0x0002] 02:35:52 NoDisplaySleepAssertion named: \"Video Wake Lock\"\n")
     let claudeOnly = holds("   pid 600(Claude): [0x0003] 01:00:00 PreventUserIdleSystemSleep named: \"Electron\"\n")
     let powerdOnly = holds("   pid 77(powerd): [0x0004] 01:00:00 NoDisplaySleepAssertion named: \"Display is on\"\n")
-    for (name, h, expected) in [("movie (display hold)", video, true), ("Discord leftover lock", discordOnly, false),
+    for (name, h, expected) in [("movie (display hold, playing sound)", video, true), ("Discord leftover lock", discordOnly, false),
+                                ("Antigravity idle lock, in the background", antigravity, false),
                                 ("Claude's own hold", claudeOnly, false), ("macOS bookkeeping", powerdOnly, false), ("no holds", [], false)] {
-        let actual = IdleSleep.inUse(h)
+        let actual = IdleSleep.inUse(h, app: appNames)
         print("\(actual == expected ? "PASS" : "FAIL") in use, \(name): \(actual)")
         if actual != expected { failures += 1 }
     }
+    PowerHolds.frontmost = { 68387 }
+    let inFront = IdleSleep.inUse(antigravity, app: appNames)
+    print("\(inFront ? "PASS" : "FAIL") in use, the app in front holds the screen: \(inFront)")
+    if !inFront { failures += 1 }
+    PowerHolds.frontmost = liveFront; PowerHolds.appOf = liveAppOf
     for (settings, expected) in [(" sleep 1 (sleep prevented by Claude)\n", 1),
                                   ("displaysleep 10\n sleep 0\n", 0), ("sleep never", nil), ("displaysleep 10", nil),
                                   (" displaysleep 10\n sleep 1 (sleep prevented by powerd)\n", 10),
@@ -2110,6 +2147,9 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
     var failures = 0
     func check(_ ok: Bool, _ what: String) { print("\(ok ? "PASS" : "FAIL") \(what)"); if !ok { failures += 1 } }
     let holds = PowerHolds.parse(fixture)
+    let liveFront = PowerHolds.frontmost, liveAppOf = PowerHolds.appOf
+    PowerHolds.frontmost = { nil }   // Discord's audio (41549) is the same app as its video locks; Chrome's helper is Chrome
+    PowerHolds.appOf = { [41549: 41425, 777: 700][$0] ?? $0 }
     check(holds.count == 21, "parse: 21 holds (got \(holds.count))")
     check(holds.filter { $0.process == "Discord" && $0.type == "NoDisplaySleepAssertion" && $0.name == "Video Wake Lock" }.count == 15,
           "parse: Discord's 15 video wake locks")
@@ -2125,13 +2165,26 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
     let ssh = PowerHolds.parse("Listed by owning process:\n   pid 950(caffeinate): [0x4] 00:03:00 PreventUserIdleSystemSleep named: \"caffeinate command-line tool\"\n")
     check(PowerHolds.rows(ssh, me: 1) { _, _ in nil } == [.init(app: "caffeinate", what: "awake", count: 1)],
           "card rows: a caffeinate with no app (started over ssh or in tmux) still counts, so idle sleep waits for it")
-    check(ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds), "screen off: idle 25m, only Discord's forgotten locks")
+    check(ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds),
+          "screen off: idle 25m, only Discord's forgotten locks, its voice channel still open")
     check(!ScreenIdle.shouldTurnOff(idleSeconds: 10 * 60, minutes: 20, screenAsleep: false, holds: holds), "screen stays: idle 10m of 20")
     check(!ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: true, holds: holds), "screen stays: already off")
     check(!ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 0, screenAsleep: false, holds: holds), "screen stays: setting off")
+    // A video someone watches is in front. Behind other windows it is a leftover, even with sound: sound keeps the Mac
+    // awake (its audio row), not the screen.
     let video = PowerHolds.parse("Listed by owning process:\n   pid 777(Google Chrome Helper): [0x1] 00:10:00 NoDisplaySleepAssertion named: \"Video Wake Lock\"\n")
-    check(video.count == 1 && !ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds + video),
-          "screen stays: a browser is really playing video")
+    let sound = PowerHolds.parse("Listed by owning process:\n   pid 194(coreaudiod): [0x2] 00:10:00 PreventUserIdleSystemSleep named: \"com.apple.audio.context.preventuseridlesleep\"\n\tResources: audio-out\n\tCreated for PID: 777.\n")
+    check(video.count == 1 && sound.first?.forPid == 777, "parse: Chrome's video lock and the sound it plays")
+    PowerHolds.frontmost = { 700 }
+    check(!ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds + video),
+          "screen stays: a video in the browser in front")
+    PowerHolds.frontmost = { nil }
+    check(ScreenIdle.shouldTurnOff(idleSeconds: 25 * 60, minutes: 20, screenAsleep: false, holds: holds + video + sound),
+          "screen off: a video with sound in a browser behind other windows")
+    let chrome: (Int32, String) -> String? = { pid, _ in pid == 777 ? "Google Chrome" : nil }
+    check(IdleSleep.inUse(holds + video + sound, app: chrome) && !IdleSleep.inUse(holds + video, app: chrome),
+          "its sound, not its screen lock, keeps the Mac awake")
+    PowerHolds.frontmost = liveFront; PowerHolds.appOf = liveAppOf
     var sent: Set<Int> = [], got: [String] = []
     for (pct, onBattery) in [(30, true), (21, true), (20, true), (19, true), (11, true), (10, true), (8, true), (8, false), (50, true), (9, true), (5, true)] {
         let r = BatteryAlert.next(percent: pct, onBattery: onBattery, sent: sent); sent = r.sent
@@ -2322,6 +2375,23 @@ if args.contains("--test-busy") {
                 if m.background.total != expected { print("FAIL background task at \(Int(dt - start)) s: counted \(m.background.total), expected \(expected)"); failures += 1 }
             }
         }
+        // A wait on work elsewhere (`g914-agent wait` in the background) holds its output open and writes nothing until the
+        // lane ends: it counts past `openLimit`, until `Busy.quietLimit` (12 h) after it was first seen.
+        try? fm.removeItem(atPath: output)
+        let waitPath = tasks.appendingPathComponent("wait.output").path
+        fm.createFile(atPath: waitPath, contents: nil)
+        let waitStart = start + 178 * every + 600
+        try? fm.setAttributes([.modificationDate: t0.addingTimeInterval(waitStart)], ofItemAtPath: waitPath)
+        let held = FileHandle(forWritingAtPath: waitPath)
+        for (label, after, expected) in [("15. wait just started", 0.0, 1), ("16. quiet wait at 1 h", 3600.0, 1),
+                                          ("17. quiet wait at 3 h, past the 2 h cap", 3 * 3600.0, 1),
+                                          ("18. quiet wait at 11 h 59 min", 12 * 3600.0 - 60, 1),
+                                          ("19. quiet wait at 12 h 1 min: no longer counted", 12 * 3600.0 + 60, 0)] {
+            m.background = Busy.scanBackground(now: t0.addingTimeInterval(waitStart + after))
+            if m.background.total != expected { print("FAIL \(label): counted \(m.background.total), expected \(expected)"); failures += 1 }
+            else { print("PASS \(label)") }
+        }
+        try? held?.close()
         m.hold.releaseNow()
     }
     exit(failures == 0 ? 0 : 1)
