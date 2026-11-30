@@ -115,6 +115,34 @@ class InstallHooks(unittest.TestCase):
         self.assertEqual(self.read_bytes(), before)
         self.assertEqual(self.backups(), [])
 
+    def test_new_account_has_no_claude_folder(self):
+        os.rmdir(self.dir)   # a Mac that never ran Claude Code: install-hooks.py makes ~/.claude itself
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(self.read_bytes())
+        for event in EVENTS:
+            self.assertEqual(len(self.loaf_commands(data, event)), 1, event)
+
+    def test_null_hooks_and_null_events_are_empty(self):
+        for start in ({"hooks": None}, {"hooks": {"Stop": None, "PreToolUse": [GATE]}}):
+            self.write(start)
+            r = self.run_script()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(self.read_bytes())
+            for event in EVENTS:
+                self.assertEqual(len(self.loaf_commands(data, event)), 1, event)
+            self.assertEqual(self.run_script("--remove").returncode, 0)
+
+    def test_wrong_shapes_write_nothing(self):
+        for bad in ([], {"hooks": [1]}, {"hooks": "x"}):
+            self.write(bad)
+            before = self.read_bytes()
+            r = self.run_script()
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertEqual(self.read_bytes(), before)
+            self.assertEqual(sorted(os.listdir(self.dir)), ["settings.json"])
+
     def test_invalid_json_writes_nothing(self):
         with open(self.path, "w") as f:
             f.write("{not json")

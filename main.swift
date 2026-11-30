@@ -644,7 +644,10 @@ final class SleepHold {
         sleepNow()
     }
 
+    /// Tests set this to stand in for the registry's SleepDisabled.
+    static var sleepDisabledOverride: Bool?
     static var sleepDisabled: Bool {
+        if let o = sleepDisabledOverride { return o }
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         defer { IOObjectRelease(root) }
         return (IORegistryEntryCreateCFProperty(root, "SleepDisabled" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool) ?? false
@@ -715,10 +718,10 @@ final class SleepHold {
         if awake, let why = floorCheck(floor != nil) {
             if floor != why { EventLog.write("safety floor: \(why); releasing the sleep hold until it clears"); floor = why }
             set(false, why: "safety floor", thenSleep: true)
-            return
-        }
-        if floor != nil { EventLog.write("safety floor cleared"); floor = nil }
-        if awake != held { set(awake, why: awake ? "keep-awake on" : "keep-awake off", thenSleep: !awake) }
+        } else if floor != nil { EventLog.write("safety floor cleared"); floor = nil }
+        // a tripped floor falls through as "keep-awake off", so a release that failed under it is retried below too
+        let want = awake && floor == nil
+        if want != held { set(want, why: want ? "keep-awake on" : "keep-awake off", thenSleep: !want) }
         else if held, pending == 0, !Self.sleepDisabled, Date().timeIntervalSince(lastReassert) > 60 {
             lastReassert = Date()
             set(true, why: "re-asserting (SleepDisabled was cleared elsewhere)", force: true)
@@ -750,7 +753,7 @@ final class SleepHold {
 
     /// Quit and SIGTERM: release synchronously (after any set still in flight).
     func releaseNow() {
-        guard available, held || pending > 0 else { return }
+        guard available, held || pending > 0 || Self.sleepDisabled else { return }   // a failed release leaves SleepDisabled on with held false
         held = false
         let rc = queue.sync { pm(0) }
         EventLog.write("sleep hold released on quit rc=\(rc) SleepDisabled=\(Self.sleepDisabled ? "yes" : "no")")
@@ -889,8 +892,7 @@ enum Busy {
     static var tasksRoot: URL? = URL(fileURLWithPath: "/private/tmp/claude-\(getuid())")
     /// An output file written to within `fresh` seconds, or held open for writing by a live process (a quiet step of a long
     /// gate writes nothing for minutes). A file that is still being written to stops counting `openLimit` after it was first
-    /// seen, so a forgotten server that keeps logging cannot keep the lid-shut Mac awake all night. A file held open that has
-    /// not changed since it was first seen is a wait on work elsewhere (a session waiting on a job on another machine, which
+    /// seen, so a forgotten server that keeps logging cannot keep the lid-shut Mac awake all night. A file held open and written in at most one scan since it was first seen is a wait on work elsewhere (a session waiting on a job on another machine, which
     /// writes nothing until the job ends, often hours later): it counts for `quietLimit`. With only the 2 h cap, the
     /// lid-shut Mac slept twice in one night while a session still waited on such jobs.
     static let openLimit = 2 * 3600.0
@@ -898,7 +900,8 @@ enum Busy {
     /// When each output file (by its real path) was first seen counting, and its modification time then; files no longer
     /// seen are dropped each scan.
     private static var firstSeen: [String: Date] = [:]
-    private static var mtimeAtFirst: [String: Int] = [:]
+    private static var lastMtime: [String: Int] = [:]
+    private static var writeCount: [String: Int] = [:]   // scans that saw a new mtime; one write is not a log, two are
     /// `bySession`: how many counting outputs each session has, and when the oldest of them was made (task start).
     struct Background { var recent = 0; var open = 0; var total: Int { recent + open }; var millis = 0.0
                         var bySession: [String: (count: Int, since: Date)] = [:] }
@@ -962,14 +965,16 @@ enum Busy {
         var b = Background()
         guard let root = tasksRoot else { return b }
         let t0 = CACurrentMediaTime()
-        var young = Set<String>(), candidates = 0, seen: [String: Date] = [:], mtimes: [String: Int] = [:]
+        var young = Set<String>(), candidates = 0, seen: [String: Date] = [:], lasts: [String: Int] = [:], writes: [String: Int] = [:]
         for f in taskFiles(under: root) {
             var st = stat()
             guard stat(f, &st) == 0 else { continue }   // follows the symlink to the subagent transcript
             let age = now.timeIntervalSince(Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec)))
             guard age <= quietLimit else { continue }
             let path = real(f), first = firstSeen[path] ?? now
-            seen[path] = first; mtimes[path] = mtimeAtFirst[path] ?? Int(st.st_mtimespec.tv_sec)
+            seen[path] = first
+            let mt = Int(st.st_mtimespec.tv_sec)
+            lasts[path] = mt; writes[path] = (writeCount[path] ?? 0) + (lastMtime[path].map { $0 != mt ? 1 : 0 } ?? 0)
             if age <= fresh {
                 guard now.timeIntervalSince(first) <= openLimit else { continue }   // still written to, but for too long
                 b.recent += 1; young.insert(path); count(&b, f, since: born(st))
@@ -980,17 +985,17 @@ enum Busy {
                 var st = stat()
                 guard stat(path, &st) == 0, now.timeIntervalSince(Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))) <= quietLimit,
                       !young.contains(path) else { continue }
-                let first = seen[path] ?? firstSeen[path] ?? now, mtime = Int(st.st_mtimespec.tv_sec)
+                let first = seen[path] ?? firstSeen[path] ?? now
                 seen[path] = first
-                let firstMtime = mtimes[path] ?? mtimeAtFirst[path] ?? mtime
-                mtimes[path] = firstMtime
-                // Unchanged since first seen: a quiet wait. Changed since: a long runner still writing.
-                guard now.timeIntervalSince(first) <= (firstMtime == mtime ? quietLimit : openLimit) else { continue }
+                // Written in at most one scan since first seen: a quiet wait (a header line, then nothing until the job ends).
+                // Written in two or more: a long runner still writing.
+                guard now.timeIntervalSince(first) <= ((writes[path] ?? writeCount[path] ?? 0) < 2 ? quietLimit : openLimit) else { continue }
                 b.open += 1; count(&b, path, since: born(st))
             }
         }
         firstSeen = seen
-        mtimeAtFirst = mtimes
+        lastMtime = lasts
+        writeCount = writes
         b.millis = (CACurrentMediaTime() - t0) * 1000
         return b
     }
@@ -1000,14 +1005,18 @@ enum Busy {
     /// (~/.claude/projects/<slug>/<id>.jsonl) with a user line "[Request interrupted by user…]". Returns when it was
     /// written, or nil when the last user or assistant line in the transcript's tail is anything else.
     private static var transcripts: [String: String] = [:]
+    private static var transcriptMisses: [String: Date] = [:]   // a session with no transcript is searched for once a minute
+    static var transcriptSearches = 0                           // tests read this
     private static var stopCache: [String: (stamp: Date, at: Date?)] = [:]
     private static let isoTime: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
     static func stoppedAt(_ id: String) -> Date? {
         let root = SessionNames.projectsRoot
-        if transcripts[id].map({ mtime($0) == nil }) ?? true {
+        if transcripts[id].map({ mtime($0) == nil }) ?? true, Date().timeIntervalSince(transcriptMisses[id] ?? .distantPast) >= 60 {
+            transcriptSearches += 1
             transcripts[id] = listDir(root).lazy.map { root + "/" + $0 + "/" + id + ".jsonl" }.first { mtime($0) != nil }
+            if transcripts[id] == nil { transcriptMisses[id] = Date() } else { transcriptMisses[id] = nil }
         }
         guard let path = transcripts[id], let stamp = mtime(path) else { return nil }
         if let c = stopCache[id], c.stamp == stamp { return c.at }
@@ -1015,7 +1024,9 @@ enum Busy {
         let fd = open(path, O_RDONLY)
         if fd >= 0 {
             defer { close(fd) }
-            let size = lseek(fd, 0, SEEK_END), want = Int(min(size, 65536))
+            let size = lseek(fd, 0, SEEK_END)
+            guard size > 0 else { stopCache[id] = (stamp, nil); return nil }   // an empty file, or a seek that failed: nothing to read
+            let want = Int(min(size, 65536))
             var buf = [UInt8](repeating: 0, count: want)
             let n = pread(fd, &buf, want, size - off_t(want))
             var lines = buf.prefix(max(n, 0)).split(separator: 0x0A)
@@ -1091,6 +1102,8 @@ final class Model: ObservableObject {
     let hold = SleepHold()
     /// The launch probe found no working sleep helper, so closing the lid will still sleep the Mac.
     @Published var helperMissing = false
+    /// Why the safety floor has the sleep hold off (battery low, Mac hot), while it does.
+    @Published var floorReason: String?
     /// macOS will not show Loaf's notifications (turned off, or the first prompt went unanswered) and won't ask again.
     @Published var notificationsOff = false
     func readNotifications() {
@@ -1142,10 +1155,10 @@ final class Model: ObservableObject {
     func checkIdleSleep(now: Date = Date()) {
         // at the battery floor (10%) agents no longer keep the Mac up: it sleeps when idle like any other day
         let keepAwake = awake && hold.floor == nil
-        guard !keepAwake, now.timeIntervalSince(lastWake) >= 120,
-              let minutes = IdleSleep.sleepMinutes(), minutes > 0 else { return }
-        let (allow, since, awakeNow, floor) = (allowSleep, now.timeIntervalSince(lastWake), awake, hold.floor)
-        Self.readQueue.async {   // the pmset reads below take 100+ ms: never on the main thread
+        guard !keepAwake, now.timeIntervalSince(lastWake) >= 120 else { return }
+        let (allow, since, awakeNow, floor, readMinutes) = (allowSleep, now.timeIntervalSince(lastWake), awake, hold.floor, readSleepMinutes)
+        Self.readQueue.async {   // the pmset reads, this one first, take 100+ ms: never on the main thread
+            guard let minutes = readMinutes(), minutes > 0 else { return }
             let holders = currentHolders()
             guard let idle = IdleSleep.idleSeconds(),
                   IdleSleep.shouldSleep(idleSeconds: idle, sleepMinutes: minutes, keepAwake: keepAwake, allowSleep: allow,
@@ -1157,7 +1170,8 @@ final class Model: ObservableObject {
     }
     /// Where the slow pmset reads run. Serial, so two reads never pile up on one slow Mac.
     private static let readQueue = DispatchQueue(label: "loaf.pmset-read", qos: .utility)
-    /// Tests replace this to see which thread reads the holds.
+    /// Tests replace these two to see which thread reads the holds and the idle-sleep setting.
+    var readSleepMinutes: () -> Int? = IdleSleep.sleepMinutes
     var readHolds: () -> [PowerHold] = PowerHolds.live
 
     /// Called once a minute by the app. Reads the holds only once the user has been away long enough.
@@ -1240,6 +1254,7 @@ final class Model: ObservableObject {
             awake = a; film.set(awake: a)
         }
         hold.sync(awake: a)   // keep-awake on = lid close does not sleep; also the battery / thermal safety floor
+        if hold.floor != floorReason { floorReason = hold.floor }
         onChange?()
     }
 
@@ -1566,7 +1581,8 @@ struct Panel: View {
                      (model.background.total, model.background.total == 1 ? "task" : "tasks")]
             .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
         let line: String
-        if !parts.isEmpty { line = parts.joined(separator: "  ·  ") }
+        if let why = model.floorReason { line = "Not keeping the Mac awake: \(why)." }   // the cat would still say Keeping watch
+        else if !parts.isEmpty { line = parts.joined(separator: "  ·  ") }
         else {
             switch model.mood {
             case .winding: line = "Agents finished. Dozing off soon."
@@ -1662,7 +1678,7 @@ struct Panel: View {
                     get: { model.allowSleep }, set: { _ in model.toggleAllowSleep() }))
                 Rectangle().fill(Ink.faint).frame(height: 1).padding(.leading, 12)
                 SettingRow(label: "Screen off after \(model.screenOffMinutes) min idle",
-                           help: "Turns the screen off when nothing keeps it on but a hold from an app that is neither in front nor playing sound", on: $model.screenOffWhenIdle)
+                           help: "Turns the screen off when nothing keeps it on but a hold from an app that is not in front", on: $model.screenOffWhenIdle)
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.group))
             .padding(.horizontal, 8)
@@ -2207,6 +2223,13 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
         m.refreshAppHolds(now: Date()); spin(1)
         check(readOnMain == false && m.appHolds.first?.app == "caffeinate", "card holds: pmset read off the main thread (main: \(String(describing: readOnMain)))")
     }
+    // the once-a-minute idle-sleep check reads `pmset -g` off the main thread too
+    MainActor.assumeIsolated {
+        let m = Model(); var readOnMain: Bool?, called = false
+        m.readSleepMinutes = { readOnMain = Thread.isMainThread; called = true; return nil }   // nil: the check stops there, nothing sleeps
+        m.checkIdleSleep(now: Date().addingTimeInterval(600)); spin(1)
+        check(called && readOnMain == false, "idle sleep: the pmset setting is read off the main thread (called: \(called), main: \(String(describing: readOnMain)))")
+    }
     // a session with no transcript is searched for once a minute, not on every refresh; once the file exists it is found
     let proj = FileManager.default.temporaryDirectory.appendingPathComponent("loaf-proj-\(getpid())")
     try? FileManager.default.createDirectory(at: proj.appendingPathComponent("slug"), withIntermediateDirectories: true)
@@ -2218,6 +2241,10 @@ if args.contains("--test-power") {   // what holds the screen and the Mac awake,
     check(SessionNames.searches == 1, "session names: a missing transcript is searched for once, not every refresh (searches: \(SessionNames.searches))")
     try? "{\"cwd\":\"/work/myproj\"}".write(to: proj.appendingPathComponent("slug/sess-1.jsonl"), atomically: true, encoding: .utf8)
     check(SessionNames.name("sess-1", now: t.addingTimeInterval(61)) == "myproj", "session names: found once the miss has aged out")
+    // the same for a busy session's transcript: Busy.stoppedAt looks again at most once a minute, and finds it once it exists
+    let before = Busy.transcriptSearches
+    _ = Busy.stoppedAt("busy-1"); _ = Busy.stoppedAt("busy-1"); _ = Busy.stoppedAt("busy-1")
+    check(Busy.transcriptSearches - before == 1, "busy sessions: a missing transcript is searched for once, not every 5 s scan (searches: \(Busy.transcriptSearches - before))")
     SessionNames.forget(); (SessionNames.appRoot, SessionNames.projectsRoot) = savedRoots
     exit(failures == 0 ? 0 : 1)
 }
@@ -2289,8 +2316,7 @@ if args.contains("--test-hold") {
         h.releaseNow(); show("quit (releaseNow)", held: false)
 
         // Drive the real manual-switch/wake path with one synthetic agent and the same fake helper.
-        let dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/hold-busy-\(UUID().uuidString)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loaf-hold-busy-\(UUID().uuidString)")
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         Busy.dir = dir; Busy.codexRoot = nil; Busy.tasksRoot = nil
@@ -2315,12 +2341,12 @@ if args.contains("--test-hold") {
     exit(failures == 0 ? 0 : 1)
 }
 // `Loaf --test-busy [--fake-sudo <script>]`: the busy signal drives the hold. Uses a simulated clock and its own busy and
-// task folders under .build, so real sessions never count. Exits 1 if any step differs from what it expects.
+// task folders in the temp folder, so real sessions never count. Exits 1 if any step differs from what it expects.
 if args.contains("--test-busy") {
     var failures = 0
     MainActor.assumeIsolated {
         let fm = FileManager.default
-        let root = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(".build/test-busy-\(UUID().uuidString)")
+        let root = fm.temporaryDirectory.appendingPathComponent("loaf-test-busy-\(UUID().uuidString)")
         try! fm.createDirectory(at: root.appendingPathComponent("busy"), withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         Busy.dir = root.appendingPathComponent("busy"); Busy.codexRoot = nil; Busy.tasksRoot = root.appendingPathComponent("tasks")
@@ -2392,6 +2418,33 @@ if args.contains("--test-busy") {
             else { print("PASS \(label)") }
         }
         try? held?.close()
+        // The same wait, but it prints one line after the first scan (a header) and then nothing: still a quiet wait, 12 h.
+        let headerPath = tasks.appendingPathComponent("header.output").path
+        fm.createFile(atPath: headerPath, contents: nil)
+        let headerStart = waitStart + 13 * 3600
+        let touchHeader = { (at: Double) in try? fm.setAttributes([.modificationDate: t0.addingTimeInterval(at)], ofItemAtPath: headerPath) }
+        touchHeader(headerStart)
+        let headerHeld = FileHandle(forWritingAtPath: headerPath)
+        m.background = Busy.scanBackground(now: t0.addingTimeInterval(headerStart))
+        touchHeader(headerStart + 60); m.background = Busy.scanBackground(now: t0.addingTimeInterval(headerStart + 90))
+        for (label, after, expected) in [("20. wait with one header line at 3 h", 3 * 3600.0, 1), ("21. same wait at 11 h 59 min", 12 * 3600.0 - 60, 1),
+                                          ("22. same wait at 12 h 1 min: no longer counted", 12 * 3600.0 + 60, 0)] {
+            m.background = Busy.scanBackground(now: t0.addingTimeInterval(headerStart + after))
+            if m.background.total != expected { print("FAIL \(label): counted \(m.background.total), expected \(expected)"); failures += 1 }
+            else { print("PASS \(label)") }
+        }
+        try? headerHeld?.close()
+        // The safety floor lets the Mac sleep while agents work, so the card must not read as if it were holding on.
+        let floorAt = headerStart + 20 * 3600
+        touch("session-floor", at: floorAt, age: 10)
+        m.hold.floorProbe = { _ in "test: battery at 9%" }
+        m.refresh(now: t0.addingTimeInterval(floorAt)); spin(0.6)
+        let tripped = Panel(model: m).summary
+        if tripped != "Not keeping the Mac awake: test: battery at 9%." { print("FAIL card on the safety floor: \"\(tripped)\""); failures += 1 } else { print("PASS 23. card says the floor has the hold off") }
+        m.hold.floorProbe = { _ in nil }
+        m.refresh(now: t0.addingTimeInterval(floorAt + 1)); spin(0.6)
+        let cleared = Panel(model: m).summary
+        if cleared != "1 Claude session" { print("FAIL card after the floor clears: \"\(cleared)\""); failures += 1 } else { print("PASS 24. card is back to the sessions when it clears") }
         m.hold.releaseNow()
     }
     exit(failures == 0 ? 0 : 1)
@@ -2433,6 +2486,36 @@ if args.contains("--test-sleep") {
         // quit never sleeps the Mac
         lid = true; calls = 0; h.sync(awake: true); spin(0.6); h.releaseNow(); spin(0.3)
         show("quit with the lid CLOSED", expected: 0)
+        // A release that fails under the safety floor (3 tries) must not stay failed: the next sync retries it, and Quit
+        // resets a SleepDisabled that is still on although Loaf thinks it let go. A stub stands in for sudo and logs each call.
+        if h.available {
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory.appendingPathComponent("loaf-stuck-\(getpid())")
+            try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+            let log = dir.appendingPathComponent("calls").path, fail = dir.appendingPathComponent("fail").path, stub = dir.appendingPathComponent("sudo").path
+            try! "#!/bin/sh\necho \"$5\" >> '\(log)'\n[ -e '\(fail)' ] && [ \"$5\" = 0 ] && exit 1\nexit 0\n".write(toFile: stub, atomically: true, encoding: .utf8)
+            chmod(stub, 0o755)
+            let realSudo = SleepHold.sudo
+            SleepHold.sudo = stub; SleepHold.sleepDisabledOverride = false
+            defer { SleepHold.sudo = realSudo; SleepHold.sleepDisabledOverride = nil }
+            let stuck = SleepHold(); stuck.sleepNow = {}
+            func zeros() -> Int { ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").split(separator: "\n").filter { $0 == "0" }.count }
+            func step(_ what: String, _ pass: Bool) { print("\(pass ? "PASS" : "FAIL")", what); if !pass { failures += 1 } }
+            stuck.probe(); spin(0.8)
+            stuck.floorProbe = { _ in nil }; stuck.sync(awake: true); spin(0.6)
+            fm.createFile(atPath: fail, contents: nil)
+            stuck.floorProbe = { _ in "test: battery at 9%" }; stuck.sync(awake: true); spin(1)
+            let failed = zeros()
+            try? fm.removeItem(atPath: fail); SleepHold.sleepDisabledOverride = true
+            stuck.sync(awake: true); spin(0.6)
+            step("failed release under the floor is retried (pmset 0 calls \(failed) -> \(zeros()))", zeros() == failed + 1)
+            let before = zeros(); stuck.releaseNow(); spin(0.3)
+            step("quit resets a SleepDisabled still on (pmset 0 calls \(before) -> \(zeros()))", zeros() == before + 1)
+            SleepHold.sleepDisabledOverride = false
+            let idle = zeros(); stuck.releaseNow(); spin(0.3)
+            step("quit with nothing held and SleepDisabled off calls nothing (pmset 0 calls \(idle) -> \(zeros()))", zeros() == idle)
+        }
     }
     exit(failures == 0 ? 0 : 1)
 }

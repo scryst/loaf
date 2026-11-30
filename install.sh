@@ -24,6 +24,7 @@ for l in $labels; do
   fi
 done
 
+mkdir -p "$agents"   # a new account has no ~/Library/LaunchAgents yet
 for l in $labels; do
   sed "s|__HOME__|$HOME|" $l.plist > $agents/$l.plist
   # and retry the bootstrap for up to 5 s in case launchd is still busy with the old job; the last try's error stands

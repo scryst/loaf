@@ -19,7 +19,10 @@ try:
     data = json.load(open(path)) if os.path.exists(path) else {}
 except ValueError as e:
     sys.exit(f"{path} is not valid JSON ({e}); nothing written")
-hooks = data.get("hooks", {})
+if not isinstance(data, dict): sys.exit(f"{path} is not a JSON object; nothing written")
+hooks = data.get("hooks") or {}   # "hooks": null is the same as none
+if not isinstance(hooks, dict): sys.exit(f'"hooks" in {path} is not an object; nothing written')
+hooks = {k: v for k, v in hooks.items() if v is not None}   # an event set to null is the same as none
 def loaf_entries(event):
     return [h for g in hooks.get(event, []) for h in g.get("hooks", []) if "loaf-busy-hook" in h.get("command", "")]
 def strip(event):
@@ -43,6 +46,7 @@ for event in list(hooks) if remove else events:
     if not remove: hooks.setdefault(event, []).append({"hooks": [ours(event)]})
 if hooks: data["hooks"] = hooks
 else: data.pop("hooks", None)
+os.makedirs(os.path.dirname(path) or ".", exist_ok=True)   # a Mac that never ran Claude Code has no ~/.claude yet
 tmp = path + ".tmp-loaf"
 mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600   # a private settings.json stays private
 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)

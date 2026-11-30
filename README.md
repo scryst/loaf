@@ -24,15 +24,15 @@ Close the lid on a long agent run and walk away. The Mac stays up until the last
   </picture>
 </p>
 
-Click the cat to see who is keeping it up: each working session by its title, how long it has run, and any background tasks it left going. Claude Code reports through hooks, Codex through the session files it writes as it works, and a background task counts for as long as it keeps writing output. Stopping a turn halfway counts as finishing it, and "Let the Mac sleep" in the card lets the Mac sleep on schedule while agents work, until it next wakes.
+Click the cat to see who is keeping it up: each working session by its title, how long it has run, and any background tasks it left going. Claude Code reports through hooks, Codex through the session files it writes as it works, and a background task counts while it keeps writing output (for up to 2 hours) or while it waits with its output open and writes nothing (for up to 12 hours). Stopping a turn halfway counts as finishing it, and "Let the Mac sleep" in the card lets the Mac sleep on schedule while agents work, until it next wakes.
 
 ## With the lid shut
 
-macOS sleeps a closed MacBook no matter what an app asks, so holding it open needs one small helper that you install with sudo (below). Until it is in, the card says that closing the lid will still sleep the Mac. With it, the lid comes down without the Mac sleeping, and a soft chime plays as it closes so you know Loaf heard it. Loaf lets go at 10% battery or when the Mac runs hot, and puts a shut Mac to sleep right away when it does. If Loaf quits or crashes, a watchdog turns sleep back on within a minute.
+macOS sleeps a closed MacBook no matter what an app asks, so holding it open needs one small helper that you install with sudo (below). Until it is in, the card says that closing the lid will still sleep the Mac. With it, the lid comes down without the Mac sleeping, and a soft chime plays as it closes so you know Loaf heard it. Loaf lets go at 10% battery or when the Mac runs hot, puts a shut Mac to sleep right away when it does, and says so on the card. If Loaf quits or crashes, a watchdog turns sleep back on within a minute.
 
 ## When something else is keeping it up
 
-Below your sessions the card lists anything else holding the Mac or the screen awake, read live: a long build you wrapped in `caffeinate`, a player with its audio still open. Some apps take a screen lock and never let it go. After 20 minutes without input, when only a lock like that is holding the screen, Loaf turns the screen off. A browser really playing a video still keeps it on. The switch is in the card.
+Below your sessions the card lists anything else holding the Mac or the screen awake, read live: a long build you wrapped in `caffeinate`, a player with its audio still open. Some apps take a screen lock and never let it go. After 20 minutes without input, when only a lock like that is holding the screen, Loaf turns the screen off. An app in front that holds the screen, a browser playing the video you are watching, still keeps it on; a hold from an app behind other windows does not. The switch is in the card.
 
 ## On battery
 

@@ -16,8 +16,8 @@ bin="$tmp/Loaf.app/Contents/MacOS/Loaf"
 "$bin" --scan-bg | sed 's/^/ok: scan-bg /'
 "$bin" --test-holders
 "$bin" --test-interrupt
-"$bin" --test-idle-sleep | grep -c PASS | sed 's/^/ok: idle-sleep passes: /'
-"$bin" --test-idle-sleep | grep -q FAIL && { echo "FAIL: idle-sleep"; exit 1; } || true
+"$bin" --test-idle-sleep > "$tmp/idle.out" || { cat "$tmp/idle.out"; echo "FAIL: idle-sleep"; exit 1; }
+echo "ok: idle-sleep passes: $(grep -c PASS "$tmp/idle.out")"
 "$bin" --test-power
 # Lid sleep rule: takes a stub in place of sudo, so the real sleep helper and pmset are never touched.
 # --fake-sudo only works with LOAF_TEST=1; without it Loaf must refuse (exit 2) and never run the stub.
