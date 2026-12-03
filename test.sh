@@ -10,6 +10,7 @@ echo "ok: build"
 zsh tests/install-order.test.sh
 bash tests/install-retry.test.sh
 bash tests/install-bootout-wait.test.sh
+sh tests/busy-hook.test.sh
 python3 tests/test_install_hooks.py 2>&1 | tail -1
 bin="$tmp/Loaf.app/Contents/MacOS/Loaf"
 "$bin" --test-prefs get | grep PASS
